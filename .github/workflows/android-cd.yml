@@ -1,0 +1,172 @@
+name: Android CD
+
+# ── Triggers ──────────────────────────────────────────────────────────────────
+# release/** / hotfix/** branches → Firebase App Distribution (internal testers)
+# v*.*.* tags on main             → Google Play internal track + GitHub Release
+on:
+  push:
+    branches:
+      - 'release/**'
+      - 'hotfix/**'
+    tags:
+      - 'v*.*.*'
+
+# Never cancel an in-flight release build — partial artifact uploads are worse than
+# slightly stale runs.
+concurrency:
+  group: cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ── Job 1: Build & sign ────────────────────────────────────────────────────
+  build-sign:
+    name: Build & Sign Release
+    runs-on: ubuntu-latest
+    outputs:
+      version-name: ${{ steps.version.outputs.name }}
+      version-code: ${{ steps.version.outputs.code }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant gradlew execute permission
+        run: chmod +x gradlew
+
+      # ── Version computation ─────────────────────────────────────────────────
+      # versionCode = GitHub Actions run number (monotonically increasing, Play-safe).
+      # versionName = semver from git tag (v1.2.0 → "1.2.0") for tagged releases,
+      #               or "0.0.<run>-<branch-slug>" for release/hotfix branch builds.
+      - name: Compute version
+        id: version
+        run: |
+          CODE="${{ github.run_number }}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            NAME="${GITHUB_REF#refs/tags/v}"
+          else
+            BRANCH_SLUG=$(echo "${GITHUB_REF#refs/heads/}" | tr '/' '-')
+            NAME="0.0.${CODE}-${BRANCH_SLUG}"
+          fi
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Building FluxShare ${NAME} (versionCode ${CODE})"
+
+      # ── Keystore ────────────────────────────────────────────────────────────
+      # Base64-encoded keystore is stored in KEYSTORE_BASE64 secret.
+      # Decoded to a temp file on the runner and removed immediately after signing.
+      - name: Decode release keystore
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "${{ runner.temp }}/release.keystore"
+
+      # ── Release build ───────────────────────────────────────────────────────
+      # Produces both AAB (required by Play Store) and APK (used by Firebase Distribution).
+      # Signing config in app/build.gradle.kts reads KEYSTORE_PATH, KEYSTORE_PASSWORD,
+      # KEY_ALIAS, KEY_PASSWORD from the environment.
+      - name: Build & sign release AAB + APK
+        env:
+          KEYSTORE_PATH:     ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS:         ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD:      ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew bundleRelease assembleRelease \
+            -PversionCode=${{ steps.version.outputs.code }} \
+            -PversionName=${{ steps.version.outputs.name }} \
+            --stacktrace
+
+      # Always remove the decoded keystore even if an earlier step failed.
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/release.keystore"
+
+      # ── Artifacts ───────────────────────────────────────────────────────────
+      - name: Upload signed build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-${{ steps.version.outputs.name }}
+          path: |
+            app/build/outputs/bundle/release/*.aab
+            app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 90
+
+  # ── Job 2: Firebase App Distribution ──────────────────────────────────────
+  # Fires only for release/** and hotfix/** branch pushes (not for tags).
+  distribute-firebase:
+    name: Distribute to Firebase (internal testers)
+    needs: build-sign
+    if: |
+      startsWith(github.ref, 'refs/heads/release/') ||
+      startsWith(github.ref, 'refs/heads/hotfix/')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download signed build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build-${{ needs.build-sign.outputs.version-name }}
+          path: dist
+
+      # Distributes the signed APK to the "internal-testers" group.
+      # Create this group in Firebase Console → App Distribution → Testers & Groups.
+      # See SETUP_GUIDE.md §3 for Firebase project setup (FluxShare has no Firebase project yet).
+      - name: Upload to Firebase App Distribution
+        uses: wzieba/Firebase-Distribution-Github-Action@v1
+        with:
+          appId:                       ${{ secrets.FIREBASE_APP_ID }}
+          serviceCredentialsFileContent: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          groups:                      internal-testers
+          file:                        dist/apk/release/app-release.apk
+          releaseNotes: |
+            Automated build from branch: ${{ github.ref_name }}
+            Run: #${{ github.run_number }}
+            Commit: ${{ github.sha }}
+
+  # ── Job 3: Google Play internal track ─────────────────────────────────────
+  # Fires only for v*.*.* tag pushes (i.e. merges to main that are tagged for release).
+  deploy-play-store:
+    name: Deploy to Google Play (internal track)
+    needs: build-sign
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download signed build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build-${{ needs.build-sign.outputs.version-name }}
+          path: dist
+
+      # Uploads the signed AAB to Google Play's internal testing track.
+      # ⚠️  status: completed means the release is finalized on the internal track.
+      # Promotion to closed/open/production is always a deliberate human action in Play Console.
+      # See SETUP_GUIDE.md §5 for service account creation and permission setup.
+      - name: Upload AAB to Google Play (internal track)
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName:                 com.rajamohan.fluxshare
+          releaseFiles:                dist/bundle/release/*.aab
+          track:                       internal
+          status:                      completed
+
+      # Creates a GitHub Release with auto-generated changelog from PR/commit history.
+      # Attaches both the AAB and APK for traceability.
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/bundle/release/*.aab
+            dist/apk/release/*.apk

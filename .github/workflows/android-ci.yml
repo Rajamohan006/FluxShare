@@ -1,0 +1,116 @@
+name: Android CI
+
+# ── Triggers ──────────────────────────────────────────────────────────────────
+# Runs on every push to feature/* and develop, and on every PR regardless of target.
+# The SonarCloud quality gate step only fires when SONAR_TOKEN is set, so the
+# workflow degrades gracefully before that secret exists.
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - 'develop'
+  pull_request:
+    branches:
+      - '**'
+
+# Cancel any in-flight CI run for the same branch/PR when a new commit is pushed.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-analyze:
+    name: Build · Test · Lint · Coverage · SonarCloud
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. Source ────────────────────────────────────────────────────────────
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          # SonarCloud needs the full git history to calculate "new code" and blame info.
+          fetch-depth: 0
+
+      # ── 2. Java toolchain ────────────────────────────────────────────────────
+      # JDK 17 is required by AGP 8.13 even though the app targets Java 11 bytecode.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ── 3. Gradle ────────────────────────────────────────────────────────────
+      # setup-gradle@v4 handles:
+      #   - Gradle wrapper validation (security: verifies checksum)
+      #   - Gradle User Home cache (~/.gradle/caches, ~/.gradle/wrapper)
+      #   - Build scan integration (optional, off by default)
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant gradlew execute permission
+        run: chmod +x gradlew
+
+      # ── 4. Build debug APK ───────────────────────────────────────────────────
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      # ── 5. Unit tests ────────────────────────────────────────────────────────
+      # JVM-only tests — no emulator required.
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      # ── 6. Android Lint ──────────────────────────────────────────────────────
+      - name: Run Android Lint
+        run: ./gradlew lintDebug --stacktrace
+
+      # Upload lint results as a SARIF file so GitHub annotates the PR diff directly.
+      - name: Upload lint SARIF to GitHub Code Scanning
+        if: always()   # upload even if lint step found issues (so annotations appear)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: app/build/reports/lint-results-debug.sarif
+          category: android-lint
+        continue-on-error: true  # SARIF upload requires Code Scanning; skip gracefully if not enabled
+
+      # ── 7. JaCoCo coverage report ────────────────────────────────────────────
+      - name: Generate JaCoCo coverage report
+        run: ./gradlew jacocoTestReport --stacktrace
+
+      - name: Upload HTML coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ github.run_number }}
+          path: app/build/reports/jacoco/jacocoTestReport/html/
+          retention-days: 14
+
+      # ── 8 + 9. SonarCloud scan + quality gate ────────────────────────────────
+      # Both steps are skipped gracefully if SONAR_TOKEN is not yet configured,
+      # so the CI workflow is useful from day one before SonarCloud is set up.
+      - name: SonarCloud analysis
+        if: ${{ env.SONAR_TOKEN != '' }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # required for PR decoration
+        run: >
+          ./gradlew :app:sonar
+          --stacktrace
+          -Dsonar.token=${{ secrets.SONAR_TOKEN }}
+
+      - name: SonarCloud quality gate
+        if: ${{ env.SONAR_TOKEN != '' }}
+        uses: sonarsource/sonarqube-quality-gate-action@master
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          scanMetadataReportFile: app/build/sonar/report-task.txt
+        timeout-minutes: 5
+
+      # ── Upload test results for visibility in GitHub Actions UI ───────────────
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.run_number }}
+          path: app/build/test-results/
+          retention-days: 7

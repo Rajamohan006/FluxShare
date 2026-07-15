@@ -1,27 +1,17 @@
-// Top-level build file where you can add configuration options common to all sub-projects/modules.
+// Top-level build file — plugin declarations only.
+// The SonarQube plugin is applied + configured in app/build.gradle.kts where it has
+// access to the Android extension (source dirs, coverage paths, etc.).
+// All versions are managed via gradle/libs.versions.toml.
 plugins {
-    id("com.android.application") version "8.5.2" apply false
-    id("org.jetbrains.kotlin.android") version "1.9.23" apply false
-    id("org.jetbrains.kotlin.plugin.serialization") version "1.9.23" apply false
-    id("com.google.dagger.hilt.android") version "2.48" apply false
-    id("com.google.devtools.ksp") version "1.9.23-1.0.20" apply false
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.kotlin.android)       apply false
+    alias(libs.plugins.kotlin.compose)       apply false
+    alias(libs.plugins.kotlin.serialization) apply false
+    alias(libs.plugins.hilt.android)         apply false
+    alias(libs.plugins.ksp)                  apply false
+    alias(libs.plugins.sonarqube)            apply false
 }
-
-/*
-buildscript {
-    repositories {
-        google()
-        mavenCentral()
-    }
-}
-
-allprojects {
-    repositories {
-         google()
-        mavenCentral()
-    }
-}*/
 
 tasks.register("clean", Delete::class) {
-    delete(rootProject.buildDir)
+    delete(layout.buildDirectory)
 }
